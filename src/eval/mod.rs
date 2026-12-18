@@ -1,0 +1,136 @@
+//! Static evaluation: how good a position looks without searching it.
+
+mod drawish;
+mod score;
+mod tables;
+mod terms;
+
+pub use score::Score;
+
+use crate::position::Position;
+use crate::types::{Color, PieceType};
+
+/// How much each kind of piece counts towards the middlegame, pawn to king.
+const PHASE_WEIGHT: [i32; PieceType::COUNT] = [0, 1, 1, 2, 4, 0];
+
+/// The phase with all pieces on the board.
+const MAX_PHASE: i32 = 24;
+
+/// The score in centipawns for the side to move: positive means it is better.
+#[must_use]
+pub fn evaluate(position: &Position) -> i32 {
+    let score =
+        piece_squares(position) + terms(position, Color::White) - terms(position, Color::Black);
+    let white = drawish::adjust(position, score.blend(phase(position), MAX_PHASE));
+    match position.side_to_move() {
+        Color::White => white,
+        Color::Black => -white,
+    }
+}
+
+/// How well one side's pieces work together.
+fn terms(position: &Position, us: Color) -> Score {
+    terms::pawns(position, us)
+        + terms::rooks(position, us)
+        + terms::mobility(position, us)
+        + terms::king_safety(position, us)
+}
+
+/// Roughly what capturing a piece of this kind gains, in centipawns.
+#[must_use]
+pub const fn piece_value(kind: PieceType) -> i32 {
+    tables::highest_value(kind)
+}
+
+/// Material and piece placement, White's minus Black's.
+fn piece_squares(position: &Position) -> Score {
+    let mut score = Score::ZERO;
+    for square in position.occupied() {
+        if let Some(piece) = position.piece_on(square) {
+            let value = tables::piece_square(piece, square);
+            match piece.color() {
+                Color::White => score += value,
+                Color::Black => score -= value,
+            }
+        }
+    }
+    score
+}
+
+/// From `MAX_PHASE` with all pieces on the board down to 0 with only kings and
+/// pawns left.
+fn phase(position: &Position) -> i32 {
+    let mut phase = 0;
+    for kind in PieceType::ALL {
+        for color in Color::ALL {
+            let count = position.pieces(color, kind).count().cast_signed();
+            phase += count * PHASE_WEIGHT[kind.index()];
+        }
+    }
+    // promotions can push it over the maximum
+    phase.min(MAX_PHASE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(fen: &str) -> Position {
+        Position::from_fen(fen).unwrap_or_else(|error| panic!("{fen}: {error}"))
+    }
+
+    fn eval(fen: &str) -> i32 {
+        evaluate(&parse(fen))
+    }
+
+    #[test]
+    fn start_position_is_equal() {
+        assert_eq!(eval(Position::START_FEN), 0);
+    }
+
+    #[test]
+    fn phase_follows_the_pieces() {
+        assert_eq!(phase(&parse(Position::START_FEN)), MAX_PHASE);
+        // no queens
+        let no_queens = "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1";
+        assert_eq!(phase(&parse(no_queens)), 16);
+        assert_eq!(phase(&parse("4k3/pppppppp/8/8/8/8/8/R3K3 w - - 0 1")), 2);
+        assert_eq!(phase(&parse("4k3/pppppppp/8/8/8/8/8/4K3 w - - 0 1")), 0);
+        // nine queens must not go past the maximum
+        let queens = "k7/8/8/8/8/8/QQ6/QQQQQQQK b - - 0 1";
+        assert_eq!(phase(&parse(queens)), MAX_PHASE);
+    }
+
+    #[test]
+    fn score_is_for_the_side_to_move() {
+        // White is a rook up
+        let white = eval("4k3/8/8/8/8/8/8/R3K3 w - - 0 1");
+        let black = eval("4k3/8/8/8/8/8/8/R3K3 b - - 0 1");
+        assert!(white > 400, "{white}");
+        assert_eq!(black, -white);
+    }
+
+    #[test]
+    fn endgame_score_by_hand() {
+        let fen = "4k3/8/8/8/4P3/8/8/4K3 w - - 0 1";
+        // phase 0, kings cancel out: one pawn on e4 in the endgame table
+        let placement = piece_squares(&parse(fen)).blend(0, MAX_PHASE);
+        assert_eq!(placement, 94 - 7);
+        // plus isolated (-10), passed on the 4th rank (+50), and the black king
+        // on a half-open file (+10)
+        assert_eq!(eval(fen), placement - 10 + 50 + 10);
+        // the same pawn about to promote is worth far more
+        assert!(eval("8/4P3/8/8/8/8/8/k3K3 w - - 0 1") > 200);
+    }
+
+    #[test]
+    fn king_hides_early_and_comes_out_late() {
+        let castled = "rnbq1rk1/pppppppp/8/8/8/8/PPPPPPPP/RNBQ1RK1 w - - 0 1";
+        let walking = "rnbq1rk1/pppppppp/8/8/4K3/8/PPPPPPPP/RNBQ1R2 w - - 0 1";
+        assert!(eval(castled) > eval(walking));
+
+        let hiding = "k7/pppp4/8/8/8/8/PPPP4/6K1 w - - 0 1";
+        let active = "k7/pppp4/8/8/4K3/8/PPPP4/8 w - - 0 1";
+        assert!(eval(active) > eval(hiding));
+    }
+}

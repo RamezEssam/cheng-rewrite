@@ -1,0 +1,64 @@
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# a newer push makes the older run pointless
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fixed, so that a new compiler or clippy can't break the checks on its own.
+  # Raise it on purpose, together with whatever it complains about.
+  RUST_VERSION: "1.99.1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows matters here: the old engine's pipe bug only happened there
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Deep perft
+        run: cargo test --locked --release --test perft -- --ignored
+
+      - name: Bench node count
+        run: |
+          expected=$(tr -d '[:space:]' < bench-nodes.txt)
+          output=$(cargo run --locked --release --quiet -- bench)
+          echo "$output"
+          actual=${output%% *}
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::bench visited $actual positions instead of $expected. If the search or evaluation was meant to change, update bench-nodes.txt."
+            exit 1
+          fi

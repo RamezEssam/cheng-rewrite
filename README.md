@@ -51,6 +51,8 @@ with **191 wins, 8 draws and 1 loss**.
 - Knows two kinds of drawish ending: the wrong-coloured bishop with a rook pawn,
   and bishops on opposite colours.
 
+- Optional evaluation by a neural network, see [below](#neural-network).
+
 ### Time management
 
 - Never plans to use more time than is left on the clock.
@@ -100,6 +102,31 @@ Add `target/release/cheng` (`cheng.exe` on Windows) as a UCI engine in a GUI suc
 as [CuteChess](https://github.com/cutechess/cutechess) or
 [Arena](http://www.playwitharena.de/).
 
+Builds use everything the processor of your PC can do, so they may not run on other
+PCs. Remove the setting in `.cargo/config.toml` to change that.
+
+## Neural network
+
+By default Cheng uses its own hand-written evaluation. It can also use the neural
+network of Stockfish 13, which is **not part of this project**. To switch it on:
+
+1. Download
+   [nn-62ef826d1a6d.nnue](https://github.com/official-stockfish/networks/raw/master/nn-62ef826d1a6d.nnue)
+   (21 MB) into a folder called `networks`.
+2. Set these UCI options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `Use NNUE` | `false` | `true` evaluates with the network |
+| `EvalFile` | `networks/nn-62ef826d1a6d.nnue` | the file, seen from the current folder or the program's folder |
+
+If the file is missing or of another design, the engine says so and keeps using its
+own evaluation. Networks of Stockfish 12 have the same design and work too, newer
+ones don't.
+
+In this mode the knowledge about positions is Stockfish's, not Cheng's. Please say
+so when you publish results.
+
 ## Development
 
 ```bash
@@ -134,6 +161,9 @@ tools\match.ps1 -Old tools\bin\before.exe -Sprt
   by the BBC engine by Code Monkey King
   ([YouTube channel](https://www.youtube.com/@chessprogramming591))
 - The PeSTO piece-square tables by Ronald Friederich
+- The optional neural network by the
+  [Stockfish](https://github.com/official-stockfish/Stockfish) developers, and the
+  NNUE design by Yu Nasu
 
 ## License
 

@@ -1,5 +1,6 @@
 //! Finding the best move by looking ahead.
 
+mod evaluator;
 mod ordering;
 mod pv;
 mod quiets;
@@ -17,10 +18,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::chess_move::Move;
-use crate::eval::{evaluate, piece_value};
+use crate::eval::piece_value;
 use crate::movegen::MoveKind;
+use crate::nnue::Network;
 use crate::position::{History, Position};
 use crate::types::{Color, PieceType};
+use evaluator::Evaluator;
 use ordering::OrderedMoves;
 use pv::PvTable;
 use quiets::QuietStats;
@@ -91,6 +94,7 @@ pub struct Searcher<'a> {
     may_stop: bool,
     pv: PvTable,
     quiets: QuietStats,
+    evaluator: Evaluator,
     /// Whether to skip and shorten unpromising lines. Switched off only in
     /// tests, where the score has to be exact.
     selective: bool,
@@ -113,8 +117,17 @@ impl<'a> Searcher<'a> {
             may_stop: false,
             pv: PvTable::new(),
             quiets: QuietStats::new(),
+            evaluator: Evaluator::new(None),
             selective: true,
         }
+    }
+
+    /// Evaluates with `network`, or with the hand-written evaluation if there is
+    /// none, which is also the default.
+    #[must_use]
+    pub fn with_network(mut self, network: Option<Arc<Network>>) -> Self {
+        self.evaluator = Evaluator::new(network);
+        self
     }
 
     /// Uses `stop` as the flag that ends the search from another thread.
@@ -398,7 +411,7 @@ impl<'a> Searcher<'a> {
             || depth < PRUNING_DEPTH
             || mate_distance(beta).is_some()
             || !has_several_pieces(position)
-            || evaluate(position) < beta
+            || self.evaluator.evaluate(position) < beta
         {
             return None;
         }
@@ -443,14 +456,14 @@ impl<'a> Searcher<'a> {
             return DRAW;
         }
         if ply >= MAX_PLY {
-            return evaluate(position);
+            return self.evaluator.evaluate(position);
         }
 
         let mut best = -INFINITY;
         if !in_check {
             // "Standing pat": nobody has to capture, so the score is at least
             // what the position is worth as it stands.
-            best = evaluate(position);
+            best = self.evaluator.evaluate(position);
             if best >= beta {
                 return best;
             }
@@ -529,6 +542,8 @@ fn is_insufficient_material(position: &Position) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::evaluate;
+    use crate::nnue::tests::random_network;
 
     const POSITIONS: [&str; 6] = [
         Position::START_FEN,
@@ -848,6 +863,31 @@ mod tests {
                 assert_eq!(careful, here - 1);
             }
         }
+    }
+
+    // ---------- evaluation ----------
+
+    #[test]
+    fn network_replaces_the_evaluation() {
+        let network = Some(Arc::new(random_network()));
+        let run = |network| {
+            let mut table = TranspositionTable::new(1);
+            Searcher::new(&mut table, History::new())
+                .with_network(network)
+                .search(&parse(POSITIONS[1]), &SearchLimits::depth(3))
+        };
+        let with_network = run(network.clone());
+        assert_ne!(with_network.score, run(None).score);
+        assert_eq!(with_network.score, run(network).score);
+        // rules come before any evaluation
+        let mut table = TranspositionTable::new(1);
+        let result = Searcher::new(&mut table, History::new())
+            .with_network(Some(Arc::new(random_network())))
+            .search(
+                &parse("6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1"),
+                &SearchLimits::depth(3),
+            );
+        assert_eq!(mate_distance(result.score), Some(1));
     }
 
     // ---------- limits ----------

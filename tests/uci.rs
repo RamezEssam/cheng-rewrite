@@ -201,6 +201,28 @@ fn bad_input_is_reported_and_survived() {
 }
 
 #[test]
+fn nnue_is_optional() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    let lines = engine.read_until("uciok");
+    let option = "option name Use NNUE type check default false";
+    assert!(lines.iter().any(|line| line == option), "{lines:?}");
+    engine.send("eval");
+    assert!(engine.read_until("0 centi")[0].ends_with("(classical)"));
+
+    // without a usable file it says so and goes on as before
+    engine.send("setoption name EvalFile value no-such-file.nnue");
+    engine.send("setoption name Use NNUE value true");
+    let error = engine.read_until("info string error");
+    assert!(error[0].contains("no-such-file.nnue"), "{error:?}");
+    engine.send("eval");
+    assert!(engine.read_until("0 centi")[0].ends_with("(classical)"));
+    assert_ne!(engine.best_move("go depth 3"), "0000");
+    engine.send("setoption name Use NNUE value maybe");
+    engine.read_until("info string error");
+}
+
+#[test]
 fn repetitions_before_the_search_count() {
     // Black is losing, but going back to h8 repeats the position. The old
     // engine forgot the earlier moves when the game started from a FEN.

@@ -6,6 +6,7 @@
 mod command;
 
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -13,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use crate::bench;
 use crate::chess_move::Move;
 use crate::eval::evaluate;
+use crate::nnue::{Network, NnueEvaluator};
 use crate::perft::divide;
 use crate::position::{History, Position};
 use crate::search::{SearchResult, Searcher, TranspositionTable, mate_distance};
@@ -21,6 +23,9 @@ use command::{Command, GoOptions};
 /// The size of the transposition table in megabytes.
 const DEFAULT_HASH: usize = 16;
 const MAX_HASH: usize = 4_096;
+
+/// The network of Stockfish 13.
+const DEFAULT_NETWORK: &str = "networks/nn-62ef826d1a6d.nnue";
 
 /// The search calls itself for every ply, so give it plenty of room.
 const STACK_SIZE: usize = 16 * 1024 * 1024;
@@ -78,6 +83,10 @@ struct Engine<W> {
     /// Lent to the search thread while it's running.
     table: Option<TranspositionTable>,
     search: Option<RunningSearch>,
+    use_nnue: bool,
+    network_file: String,
+    /// Loaded only while `use_nnue` is on.
+    network: Option<Arc<Network>>,
 }
 
 struct RunningSearch {
@@ -94,6 +103,9 @@ impl<W: Write + Send + 'static> Engine<W> {
             history: History::new(),
             table: None,
             search: None,
+            use_nnue: false,
+            network_file: DEFAULT_NETWORK.to_owned(),
+            network: None,
         }
     }
 
@@ -104,8 +116,14 @@ impl<W: Write + Send + 'static> Engine<W> {
             Command::IsReady => self.output.line("readyok"),
             Command::Print => self.output.line(&self.position.to_string()),
             Command::Evaluate => {
-                let score = evaluate(&self.position);
-                let text = format!("{score} centipawns for the side to move");
+                let (score, kind) = match &self.network {
+                    Some(network) => {
+                        let mut evaluator = NnueEvaluator::new(Arc::clone(network));
+                        (evaluator.evaluate(&self.position), "NNUE")
+                    }
+                    None => (evaluate(&self.position), "classical"),
+                };
+                let text = format!("{score} centipawns for the side to move ({kind})");
                 self.output.line(&text);
             }
             Command::Nothing => {}
@@ -156,6 +174,11 @@ impl<W: Write + Send + 'static> Engine<W> {
         ));
         self.output
             .line("option name Threads type spin default 1 min 1 max 1");
+        self.output
+            .line("option name Use NNUE type check default false");
+        self.output.line(&format!(
+            "option name EvalFile type string default {DEFAULT_NETWORK}"
+        ));
         self.output.line("uciok");
     }
 
@@ -191,8 +214,39 @@ impl<W: Write + Send + 'static> Engine<W> {
             }
             // there is only one thread so far, but GUIs like to set this
             "threads" => Ok(()),
+            "use nnue" => {
+                self.use_nnue = match value.to_ascii_lowercase().as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(format!("bad value {value:?} for Use NNUE")),
+                };
+                self.update_network()
+            }
+            "evalfile" => {
+                value.clone_into(&mut self.network_file);
+                self.update_network()
+            }
             _ => Err(format!("unknown option {name:?}")),
         }
+    }
+
+    /// Loads the network or drops it, depending on the options. If loading
+    /// fails, the hand-written evaluation stays in use.
+    fn update_network(&mut self) -> Result<(), String> {
+        self.network = None;
+        // scores from different evaluations must not be mixed
+        if let Some(table) = &mut self.table {
+            table.clear();
+        }
+        if self.use_nnue {
+            let path = find_file(&self.network_file);
+            let network = Network::load(&path)
+                .map_err(|error| format!("{error}. Using the classical evaluation."))?;
+            self.network = Some(Arc::new(network));
+            self.output
+                .line(&format!("info string using NNUE from {}", path.display()));
+        }
+        Ok(())
     }
 
     fn start_search(&mut self, options: &GoOptions) {
@@ -201,6 +255,7 @@ impl<W: Write + Send + 'static> Engine<W> {
         let position = self.position.clone();
         let history = self.history.clone();
         let output = self.output.clone();
+        let network = self.network.clone();
         let mut table = self
             .table
             .take()
@@ -211,6 +266,7 @@ impl<W: Write + Send + 'static> Engine<W> {
         let search = move || {
             let result = Searcher::new(&mut table, history)
                 .with_stop_flag(Arc::clone(&stop_flag))
+                .with_network(network)
                 .search_and_report(&position, &limits, |result| output.line(&info(result)));
             // an infinite search may only answer once it's told to
             while wait_for_stop && !stop_flag.load(Ordering::Relaxed) {
@@ -246,6 +302,19 @@ impl<W: Write + Send + 'static> Engine<W> {
             total += count;
         }
         self.output.line(&format!("total: {total}"));
+    }
+}
+
+/// A relative path counts from the current folder or, if there is no such file,
+/// from the folder of the program. GUIs start engines from all kinds of places.
+fn find_file(file: &str) -> PathBuf {
+    let path = Path::new(file);
+    let program = std::env::current_exe().unwrap_or_default();
+    let beside_program = program.with_file_name("").join(path);
+    if !path.exists() && beside_program.exists() {
+        beside_program
+    } else {
+        path.to_owned()
     }
 }
 

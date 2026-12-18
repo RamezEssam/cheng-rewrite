@@ -1,0 +1,5 @@
+# Use everything the processor of this PC can do. It makes the neural network
+# about 70% faster, but the program may not run on PCs with older processors.
+# To build a program for other PCs, remove this setting first.
+[build]
+rustflags = ["-C", "target-cpu=native"]

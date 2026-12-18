@@ -21,10 +21,22 @@ const MAX_PHASE: i32 = 24;
 pub fn evaluate(position: &Position) -> i32 {
     let score =
         piece_squares(position) + terms(position, Color::White) - terms(position, Color::Black);
-    let white = drawish::adjust(position, score.blend(phase(position), MAX_PHASE));
+    let white = score.blend(phase(position), MAX_PHASE);
+    correct_drawish(position, for_side_to_move(position, white))
+}
+
+/// Corrects a score for the side to move, from any kind of evaluation, if the
+/// ending is harder to win than it looks.
+pub(crate) fn correct_drawish(position: &Position, score: i32) -> i32 {
+    let white = drawish::adjust(position, for_side_to_move(position, score));
+    for_side_to_move(position, white)
+}
+
+/// Turns a score from White's side into one for the side to move, or back.
+fn for_side_to_move(position: &Position, score: i32) -> i32 {
     match position.side_to_move() {
-        Color::White => white,
-        Color::Black => -white,
+        Color::White => score,
+        Color::Black => -score,
     }
 }
 

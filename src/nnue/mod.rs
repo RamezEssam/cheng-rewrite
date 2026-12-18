@@ -76,6 +76,57 @@ impl<const IN: usize, const OUT: usize> Layer<IN, OUT> {
     }
 }
 
+/// The outputs of the first layer.
+const HIDDEN: usize = 32;
+
+/// The first and by far the largest layer.
+///
+/// About four out of five of its inputs are zero and change nothing. So the
+/// weights are grouped by input instead of by output, and only the inputs that
+/// matter are gone through. Taking them in pairs suits the processor.
+struct FirstLayer {
+    biases: [i32; HIDDEN],
+    /// For each pair of inputs, the two weights for each output.
+    weights: Vec<[[i16; 2]; HIDDEN]>,
+}
+
+impl FirstLayer {
+    fn read(reader: &mut Reader) -> Result<Self, NetworkError> {
+        let layer = Layer::<{ 2 * HALF }, HIDDEN>::read(reader)?;
+        let mut weights = vec![[[0; 2]; HIDDEN]; HALF];
+        for (output, row) in layer.weights.iter().enumerate() {
+            for (pair, two) in weights.iter_mut().zip(row.as_chunks::<2>().0) {
+                pair[output] = *two;
+            }
+        }
+        Ok(Self {
+            biases: layer.biases,
+            weights,
+        })
+    }
+
+    fn apply(&self, input: &[i16; 2 * HALF]) -> [i32; HIDDEN] {
+        // Listing the pairs first avoids a hard-to-predict decision for each.
+        let pairs = input.as_chunks::<2>().0;
+        let mut used = [0_u8; HALF];
+        let mut count = 0;
+        for (number, [first, second]) in (0..=u8::MAX).zip(pairs) {
+            used[count] = number;
+            count += usize::from(first | second != 0);
+        }
+
+        let mut output = self.biases;
+        for &number in &used[..count] {
+            let number = usize::from(number);
+            let [first, second] = pairs[number].map(i32::from);
+            for (sum, &[a, b]) in output.iter_mut().zip(&self.weights[number]) {
+                *sum += i32::from(a) * first + i32::from(b) * second;
+            }
+        }
+        output
+    }
+}
+
 /// Scales the sums of a layer down and limits them, for the next layer.
 fn activate<const N: usize>(sums: &[i32; N]) -> [i16; N] {
     sums.map(|sum| (sum >> 6).clamp(0, 127) as i16)
@@ -86,8 +137,8 @@ pub struct Network {
     input_biases: [i16; HALF],
     /// One column for each input.
     input_weights: Vec<[i16; HALF]>,
-    hidden: Layer<{ 2 * HALF }, 32>,
-    second_hidden: Layer<32, 32>,
+    hidden: FirstLayer,
+    second_hidden: Layer<HIDDEN, 32>,
     output: Layer<32, 1>,
 }
 
@@ -125,7 +176,7 @@ impl Network {
         let network = Self {
             input_biases,
             input_weights,
-            hidden: Layer::read(&mut reader)?,
+            hidden: FirstLayer::read(&mut reader)?,
             second_hidden: Layer::read(&mut reader)?,
             output: Layer::read(&mut reader)?,
         };
@@ -261,6 +312,33 @@ pub(crate) mod tests {
         }
         let missing = Network::load(Path::new("no-such-file.nnue"));
         assert!(missing.is_err_and(|error| error.to_string().contains("no-such-file")));
+    }
+
+    #[test]
+    fn first_layer_matches_the_plain_calculation() {
+        let file = random_file();
+        // the first layer comes after the second of the three hashes
+        let start = 12 + 3 + 4 + 2 * HALF * (1 + INPUTS) + 4;
+        let plain = Layer::<{ 2 * HALF }, HIDDEN>::read(&mut Reader(&file[start..])).unwrap();
+        let fast = FirstLayer::read(&mut Reader(&file[start..])).unwrap();
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        // from all zeros to none
+        for percent in [0, 1, 20, 50, 100] {
+            for _ in 0..20 {
+                let input: [i16; 2 * HALF] = std::array::from_fn(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let value = i16::try_from((state >> 40) % 127 + 1).unwrap();
+                    if (state >> 32) % 100 < percent {
+                        value
+                    } else {
+                        0
+                    }
+                });
+                assert_eq!(fast.apply(&input), plain.apply(&input), "{percent}%");
+            }
+        }
     }
 
     #[test]

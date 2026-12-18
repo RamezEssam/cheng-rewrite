@@ -9,6 +9,7 @@ use std::fmt;
 
 use crate::attacks::{bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks};
 use crate::bitboard::Bitboard;
+use crate::eval::{self, Score};
 use crate::types::{CastlingRights, Color, File, Piece, PieceType, Rank, Square};
 use crate::zobrist;
 
@@ -24,6 +25,10 @@ pub struct Position {
     halfmove: u16,
     fullmove: u16,
     hash: u64,
+    /// The sum of all piece values and square bonuses, White's minus Black's.
+    placement: Score,
+    /// The sum of all phase weights: high with many pieces, 0 without any.
+    phase: i32,
     /// Enemy pieces giving check. Set by `update_checkers`, not by the helpers.
     checkers: Bitboard,
 }
@@ -31,7 +36,7 @@ pub struct Position {
 /// Building and changing a position.
 ///
 /// These are the only functions that write to the fields the hash covers. Each
-/// one keeps the bitboards, the mailbox and the hash in step.
+/// one keeps the bitboards, the mailbox, the hash and the score in step.
 impl Position {
     /// No pieces, White to move, no castling rights.
     fn empty() -> Self {
@@ -45,6 +50,8 @@ impl Position {
             halfmove: 0,
             fullmove: 1,
             hash: zobrist::castling(CastlingRights::NONE),
+            placement: Score::ZERO,
+            phase: 0,
             checkers: Bitboard::EMPTY,
         }
     }
@@ -56,6 +63,8 @@ impl Position {
         self.by_color[piece.color().index()].set(square);
         self.mailbox[square.index()] = Some(piece);
         self.hash ^= zobrist::piece(piece, square);
+        self.placement += eval::piece_placement(piece, square);
+        self.phase += eval::phase_weight(piece.kind());
     }
 
     /// Takes the piece off `square` and returns it, or `None` if there was none.
@@ -64,6 +73,8 @@ impl Position {
         self.by_type[piece.kind().index()].clear(square);
         self.by_color[piece.color().index()].clear(square);
         self.hash ^= zobrist::piece(piece, square);
+        self.placement -= eval::piece_placement(piece, square);
+        self.phase -= eval::phase_weight(piece.kind());
         Some(piece)
     }
 
@@ -174,6 +185,18 @@ impl Position {
         self.hash
     }
 
+    /// Material and piece placement, White's minus Black's.
+    #[must_use]
+    pub(crate) const fn placement(&self) -> Score {
+        self.placement
+    }
+
+    /// The sum of the phase weights of all pieces.
+    #[must_use]
+    pub(crate) const fn phase(&self) -> i32 {
+        self.phase
+    }
+
     /// The enemy pieces giving check to the side to move.
     #[must_use]
     pub const fn checkers(&self) -> Bitboard {
@@ -253,16 +276,20 @@ mod tests {
     const WHITE_KNIGHT: Piece = Piece::new(Color::White, PieceType::Knight);
     const BLACK_QUEEN: Piece = Piece::new(Color::Black, PieceType::Queen);
 
-    /// Rebuilds the bitboards and the hash from the mailbox and compares them.
+    /// Rebuilds everything else from the mailbox and compares it.
     pub(super) fn assert_consistent(position: &Position) {
         let mut by_type = [Bitboard::EMPTY; PieceType::COUNT];
         let mut by_color = [Bitboard::EMPTY; Color::COUNT];
         let mut hash = zobrist::castling(position.castling);
+        let mut placement = Score::ZERO;
+        let mut phase = 0;
         for square in Square::ALL {
             if let Some(piece) = position.mailbox[square.index()] {
                 by_type[piece.kind().index()].set(square);
                 by_color[piece.color().index()].set(square);
                 hash ^= zobrist::piece(piece, square);
+                placement += eval::piece_placement(piece, square);
+                phase += eval::phase_weight(piece.kind());
             }
         }
         if let Some(square) = position.en_passant {
@@ -274,6 +301,8 @@ mod tests {
         assert_eq!(position.by_type, by_type);
         assert_eq!(position.by_color, by_color);
         assert_eq!(position.hash, hash);
+        assert_eq!(position.placement, placement);
+        assert_eq!(position.phase, phase);
     }
 
     #[test]

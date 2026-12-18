@@ -51,8 +51,8 @@ fn random_position(state: &mut u64) -> Option<Position> {
 }
 
 fn is_balanced(position: &Position) -> bool {
-    let mut table = TranspositionTable::new(1);
+    let table = TranspositionTable::new(1);
     let result =
-        Searcher::new(&mut table, History::new()).search(position, &SearchLimits::depth(DEPTH));
+        Searcher::new(&table, History::new()).search(position, &SearchLimits::depth(DEPTH));
     result.score.abs() <= MAX_SCORE
 }

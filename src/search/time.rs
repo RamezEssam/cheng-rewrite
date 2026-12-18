@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::chess_move::Move;
+
 /// When a search has to end. Whatever is reached first counts, and without any
 /// limit it only ends when told to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -46,6 +48,8 @@ const EXPECTED_MOVES: u32 = 30;
 struct Budget {
     /// Don't start another depth after this.
     soft: Duration,
+    /// Whether the soft limit may be moved, depending on how the search goes.
+    is_flexible: bool,
     /// Stop at once after this.
     hard: Duration,
 }
@@ -56,6 +60,7 @@ impl Budget {
         Self {
             soft: usable,
             hard: usable,
+            is_flexible: false,
         }
     }
 
@@ -70,6 +75,7 @@ impl Budget {
             // another depth usually takes longer than all the ones before it
             soft: (target * 3 / 5).min(most),
             hard: (target * 3).min(most),
+            is_flexible: true,
         }
     }
 }
@@ -79,10 +85,21 @@ fn usable(time: Duration) -> Duration {
     time.saturating_sub(OVERHEAD).max(time / 2)
 }
 
+/// From this many depths with the same best move on, the choice counts as clear.
+const CLEAR_CHOICE: u32 = 6;
+
+/// A score that falls by this much from one depth to the next is trouble.
+const TROUBLE: i32 = 30;
+
 /// The running clock of one search.
 pub(super) struct Timer {
     start: Instant,
     budget: Option<Budget>,
+    best_move: Option<Move>,
+    /// How many depths in a row have had the same best move.
+    stability: u32,
+    score: i32,
+    is_in_trouble: bool,
 }
 
 impl Timer {
@@ -92,7 +109,37 @@ impl Timer {
         Self {
             start: Instant::now(),
             budget: by_move.or(by_clock),
+            best_move: None,
+            stability: 0,
+            score: 0,
+            is_in_trouble: false,
         }
+    }
+
+    /// Takes note of the result of a finished depth.
+    pub(super) fn update(&mut self, best_move: Option<Move>, score: i32) {
+        self.is_in_trouble = self.best_move.is_some() && score <= self.score - TROUBLE;
+        self.stability = if self.best_move == best_move {
+            self.stability + 1
+        } else {
+            0
+        };
+        self.best_move = best_move;
+        self.score = score;
+    }
+
+    /// The soft limit, adapted to the position: less time if the same move keeps
+    /// coming out best, more if it has just changed or the score is falling.
+    fn soft_limit(&self, budget: Budget) -> Duration {
+        if !budget.is_flexible {
+            return budget.soft;
+        }
+        // from 140% right after a change down to 80%
+        let mut percent = 140 - 10 * self.stability.min(CLEAR_CHOICE);
+        if self.is_in_trouble {
+            percent += 40;
+        }
+        (budget.soft * percent / 100).min(budget.hard)
     }
 
     pub(super) fn elapsed(&self) -> Duration {
@@ -101,7 +148,8 @@ impl Timer {
 
     /// Whether there's no point in starting another depth.
     pub(super) fn is_soft_limit_reached(&self) -> bool {
-        self.budget.is_some_and(|b| self.elapsed() >= b.soft)
+        self.budget
+            .is_some_and(|budget| self.elapsed() >= self.soft_limit(budget))
     }
 
     /// Whether the search has to stop right now.
@@ -113,6 +161,8 @@ impl Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chess_move::MoveFlag;
+    use crate::types::Square;
 
     fn ms(milliseconds: u64) -> Duration {
         Duration::from_millis(milliseconds)
@@ -193,5 +243,57 @@ mod tests {
     fn no_time_limit_means_no_budget() {
         let timer = Timer::start(&SearchLimits::depth(5));
         assert!(!timer.is_soft_limit_reached() && !timer.is_hard_limit_reached());
+    }
+
+    #[test]
+    fn soft_limit_follows_the_search() {
+        let limits = SearchLimits {
+            clock: Some(Clock {
+                remaining: ms(300_000),
+                increment: Duration::ZERO,
+                moves_to_go: None,
+            }),
+            ..SearchLimits::default()
+        };
+        let mut timer = Timer::start(&limits);
+        let budget = timer.budget.unwrap();
+        let is_percent =
+            |timer: &Timer, percent: u32| timer.soft_limit(budget) == budget.soft * percent / 100;
+        let first = Some(Move::new(Square::E2, Square::E4, MoveFlag::DoublePush));
+        let second = Some(Move::new(Square::D2, Square::D4, MoveFlag::DoublePush));
+
+        timer.update(first, 20);
+        assert!(is_percent(&timer, 140));
+        // the longer it stays the same, the less time
+        for _ in 0..10 {
+            timer.update(first, 20);
+        }
+        assert!(is_percent(&timer, 80));
+        // a falling score asks for more, a rising one doesn't
+        timer.update(first, -20);
+        assert!(is_percent(&timer, 120));
+        timer.update(first, 200);
+        assert!(is_percent(&timer, 80));
+        // and so does a change of mind
+        timer.update(second, 190);
+        assert!(is_percent(&timer, 140));
+        timer.update(first, 100);
+        assert!(is_percent(&timer, 180));
+        // but never more than the hard limit
+        assert!(timer.soft_limit(budget) <= budget.hard);
+    }
+
+    #[test]
+    fn fixed_move_time_is_not_changed() {
+        let limits = SearchLimits {
+            move_time: Some(ms(1_000)),
+            ..SearchLimits::default()
+        };
+        let mut timer = Timer::start(&limits);
+        let budget = timer.budget.unwrap();
+        for _ in 0..10 {
+            timer.update(None, 0);
+        }
+        assert_eq!(timer.soft_limit(budget), ms(970));
     }
 }

@@ -52,6 +52,9 @@ jobs:
       - name: Deep perft
         run: cargo test --locked --release --test perft -- --ignored
 
+      - name: Slow search test
+        run: cargo test --locked --release --lib zugzwang -- --ignored
+
       - name: Bench node count
         run: |
           expected=$(tr -d '[:space:]' < bench-nodes.txt)

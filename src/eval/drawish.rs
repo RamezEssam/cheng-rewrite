@@ -22,6 +22,29 @@ pub(super) fn adjust(position: &Position, score: i32) -> i32 {
     }
 }
 
+/// Corrects `score` for opposite-colored bishops with rooks still on the board.
+/// That's less drawish than without them, but a lead still counts for less.
+///
+/// Only for the hand-written evaluation. A neural network judges this by itself.
+pub(super) fn adjust_with_rooks(position: &Position, score: i32) -> i32 {
+    let count = |color, kind| position.pieces(color, kind).count();
+    let rooks = count(Color::White, PieceType::Rook);
+    let has_bishop_and_rooks = |color| {
+        let others = count(color, PieceType::Knight) + count(color, PieceType::Queen);
+        rooks > 0 && count(color, PieceType::Rook) == rooks && others == 0
+    };
+    let bishop = |color| {
+        let bishops = position.pieces(color, PieceType::Bishop);
+        bishops
+            .lsb()
+            .filter(|_| bishops.count() == 1 && has_bishop_and_rooks(color))
+    };
+    match (bishop(Color::White), bishop(Color::Black)) {
+        (Some(white), Some(black)) if is_light(white) != is_light(black) => score * 3 / 4,
+        _ => score,
+    }
+}
+
 /// Only bishops and pawns on one edge file, where no bishop can control the
 /// promotion square and the lone enemy king is already next to it.
 ///
@@ -162,6 +185,30 @@ mod tests {
             "5b1k/7P/4P3/8/4BK2/8/8/2B5 w - - 0 1",
         ] {
             assert_eq!(adjusted(fen, Color::White), 800, "{fen}");
+        }
+    }
+
+    #[test]
+    fn opposite_bishops_with_rooks_count_three_quarters() {
+        let adjusted = |fen: &str| adjust_with_rooks(&Position::from_fen(fen).unwrap(), -800);
+        for fen in [
+            // move 56 of a game against Stockfish that should have been won
+            "5r1k/3R3P/6B1/3Kp3/5P2/8/1b6/8 w - - 0 56",
+            // two rooks each
+            "r4r1k/3R3P/6B1/3Kp3/5P2/8/1b6/R7 w - - 0 1",
+        ] {
+            assert_eq!(adjusted(fen), -600, "{fen}");
+        }
+        for fen in [
+            // no rooks: the other rule takes care of it
+            "7k/7P/6B1/3Kp3/5P2/8/1b6/8 w - - 0 1",
+            // a rook against none, and bishops on the same color
+            "7k/3R3P/6B1/3Kp3/5P2/8/1b6/8 w - - 0 1",
+            "5r1k/3R3P/6B1/3Kp3/5P2/8/b7/8 w - - 0 1",
+            // another piece
+            "5r1k/3R3P/6B1/3Kp3/5P2/8/1b6/N7 w - - 0 1",
+        ] {
+            assert_eq!(adjusted(fen), -800, "{fen}");
         }
     }
 }

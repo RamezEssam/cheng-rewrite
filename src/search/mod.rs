@@ -2,6 +2,7 @@
 
 mod evaluator;
 mod ordering;
+mod parallel;
 mod pv;
 mod quiets;
 mod see;
@@ -9,12 +10,14 @@ mod time;
 mod tt;
 mod value;
 
+pub(crate) use parallel::STACK_SIZE;
+pub use parallel::SharedSearch;
 pub use time::{Clock, SearchLimits};
 pub use tt::TranspositionTable;
 pub use value::mate_distance;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::chess_move::Move;
@@ -43,6 +46,17 @@ const PRUNING_DEPTH: u16 = 3;
 
 /// The first few moves are never reduced.
 const FULL_DEPTH_MOVES: u32 = 3;
+
+/// Reverse futility pruning needs an advantage of this much per ply, and is used
+/// up to this depth.
+const REVERSE_FUTILITY_DEPTH: u16 = 6;
+const REVERSE_FUTILITY_MARGIN: i32 = 80;
+
+/// Futility and late move pruning: up to this depth, quiet moves are skipped if
+/// the position is too bad for them to help, or if many moves have failed already.
+const QUIET_PRUNING_DEPTH: u16 = 4;
+const FUTILITY_BASE: i32 = 100;
+const FUTILITY_MARGIN: i32 = 90;
 
 /// What a capture may gain in position besides the captured piece.
 const DELTA_MARGIN: i32 = 200;
@@ -77,9 +91,20 @@ pub struct SearchResult {
 /// stored scores aren't trusted from this halfmove clock on.
 const TABLE_HALFMOVE_LIMIT: u16 = 90;
 
-/// The state of one search.
+/// How far a search has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// There is no move to play yet, so it can't stop.
+    Starting,
+    Running,
+    /// The search is over. Every score from now on is meaningless, so nothing
+    /// may be stored or compared any more, only the way back to the root.
+    Stopped,
+}
+
+/// Everything one thread needs for a search.
 pub struct Searcher<'a> {
-    table: &'a mut TranspositionTable,
+    table: &'a TranspositionTable,
     history: History,
     nodes: u64,
     selective_depth: u16,
@@ -87,14 +112,16 @@ pub struct Searcher<'a> {
     timer: Timer,
     /// Set from outside to end the search.
     stop: Arc<AtomicBool>,
-    /// The search is over. Every score from now on is meaningless, so nothing
-    /// may be stored or compared any more, only the way back to the root.
-    stopped: bool,
-    /// Off until there is a move to play.
-    may_stop: bool,
+    state: State,
+    /// Where the other threads of the same search count their positions.
+    helper_nodes: Option<Arc<AtomicU64>>,
+    /// 0 for the main thread.
+    helper_number: usize,
     pv: PvTable,
     quiets: QuietStats,
     evaluator: Evaluator,
+    /// Whether null moves are allowed. Off while one is being double-checked.
+    null_moves: bool,
     /// Whether to skip and shorten unpromising lines. Switched off only in
     /// tests, where the score has to be exact.
     selective: bool,
@@ -104,7 +131,7 @@ impl<'a> Searcher<'a> {
     /// `history` holds the positions of the game before the one to search, so
     /// that repetitions are recognised. `table` is kept between searches.
     #[must_use]
-    pub fn new(table: &'a mut TranspositionTable, history: History) -> Self {
+    pub fn new(table: &'a TranspositionTable, history: History) -> Self {
         Self {
             table,
             history,
@@ -113,11 +140,13 @@ impl<'a> Searcher<'a> {
             max_nodes: u64::MAX,
             timer: Timer::start(&SearchLimits::default()),
             stop: Arc::default(),
-            stopped: false,
-            may_stop: false,
+            state: State::Starting,
+            helper_nodes: None,
+            helper_number: 0,
             pv: PvTable::new(),
             quiets: QuietStats::new(),
             evaluator: Evaluator::new(None),
+            null_moves: true,
             selective: true,
         }
     }
@@ -135,6 +164,34 @@ impl<'a> Searcher<'a> {
     pub fn with_stop_flag(mut self, stop: Arc<AtomicBool>) -> Self {
         self.stop = stop;
         self
+    }
+
+    /// Adds the positions counted in `nodes` by helpers to the results.
+    fn with_helpers(mut self, nodes: Arc<AtomicU64>) -> Self {
+        self.helper_nodes = Some(nodes);
+        self
+    }
+
+    /// Makes this one of the helpers, which count their positions in `nodes`.
+    /// `number` starts at 1.
+    fn into_helper(mut self, number: usize, nodes: Arc<AtomicU64>) -> Self {
+        self.helper_number = number;
+        self.helper_nodes = Some(nodes);
+        self
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state == State::Stopped
+    }
+
+    const fn is_helper(&self) -> bool {
+        self.helper_number > 0
+    }
+
+    /// The positions visited by all threads so far.
+    fn total_nodes(&self) -> u64 {
+        let helpers = self.helper_nodes.as_ref().filter(|_| !self.is_helper());
+        self.nodes + helpers.map_or(0, |nodes| nodes.load(Ordering::Relaxed))
     }
 
     /// Searches one ply deeper at a time until a limit is reached.
@@ -156,9 +213,11 @@ impl<'a> Searcher<'a> {
         self.nodes = 0;
         self.selective_depth = 0;
         self.max_nodes = limits.nodes.unwrap_or(u64::MAX);
-        self.stopped = false;
-        self.may_stop = false;
-        self.table.start_search();
+        self.state = State::Starting;
+        self.null_moves = true;
+        if !self.is_helper() {
+            self.table.start_search();
+        }
 
         let mut result = SearchResult {
             best_move: None,
@@ -174,9 +233,12 @@ impl<'a> Searcher<'a> {
         // with a clock running, don't think about a move that has to be played
         let is_forced = limits.clock.is_some() && position.legal_moves().len() == 1;
 
-        for depth in 1..=max_depth {
+        // Every other helper is one depth ahead, so that they don't all do the
+        // same at the same time.
+        let first_depth = if self.helper_number % 2 == 1 { 2 } else { 1 };
+        for depth in first_depth..=max_depth {
             let score = self.search_root(position, depth, result.score);
-            if self.stopped {
+            if self.is_stopped() {
                 break;
             }
             result.score = score;
@@ -184,17 +246,18 @@ impl<'a> Searcher<'a> {
             result.pv = self.pv.root().to_vec();
             result.best_move = result.pv.first().copied();
             result.selective_depth = self.selective_depth;
-            result.nodes = self.nodes;
+            result.nodes = self.total_nodes();
             result.time = self.timer.elapsed();
             result.table_permille = self.table.permille_used();
             report(&result);
-            self.may_stop = true;
+            self.timer.update(result.best_move, score);
+            self.state = State::Running;
             let is_game_over = result.best_move.is_none();
             if is_game_over || is_forced || self.timer.is_soft_limit_reached() {
                 break;
             }
         }
-        result.nodes = self.nodes;
+        result.nodes = self.total_nodes();
         result.time = self.timer.elapsed();
         result
     }
@@ -203,14 +266,20 @@ impl<'a> Searcher<'a> {
     fn enter_node(&mut self, ply: u16) {
         self.nodes += 1;
         self.selective_depth = self.selective_depth.max(ply);
-        if !self.may_stop {
+        if self.is_helper()
+            && self.nodes.is_multiple_of(CHECK_INTERVAL)
+            && let Some(nodes) = &self.helper_nodes
+        {
+            nodes.fetch_add(CHECK_INTERVAL, Ordering::Relaxed);
+        }
+        if self.state == State::Starting {
             return;
         }
         let is_time_up = || self.stop.load(Ordering::Relaxed) || self.timer.is_hard_limit_reached();
         if self.nodes >= self.max_nodes
             || (self.nodes.is_multiple_of(CHECK_INTERVAL) && is_time_up())
         {
-            self.stopped = true;
+            self.state = State::Stopped;
         }
     }
 
@@ -226,7 +295,7 @@ impl<'a> Searcher<'a> {
         }
         loop {
             let score = self.negamax(position, depth, 0, alpha, beta, false);
-            if self.stopped {
+            if self.is_stopped() {
                 return score;
             }
             margin *= 4;
@@ -265,7 +334,7 @@ impl<'a> Searcher<'a> {
         }
         self.enter_node(ply);
         self.pv.clear(ply);
-        if self.stopped {
+        if self.is_stopped() {
             return DRAW;
         }
 
@@ -282,16 +351,18 @@ impl<'a> Searcher<'a> {
             }
         }
 
-        // With a window this narrow, the question is only "better or not?".
+        // With a window this narrow, the question is only "better or not?". Then
+        // the evaluation alone can often tell that a line isn't worth searching.
         let is_narrow = beta - alpha == 1;
-        if may_pass
-            && is_narrow
-            && !in_check
-            && let Some(score) = self.try_null_move(position, depth, ply, beta)
+        let static_score =
+            (self.selective && is_narrow && !in_check).then(|| self.evaluator.evaluate(position));
+        if let Some(static_score) = static_score
+            && let Some(score) =
+                self.prune_by_score(position, depth, ply, beta, static_score, may_pass)
         {
             return score;
         }
-        if self.stopped {
+        if self.is_stopped() {
             return DRAW;
         }
 
@@ -300,7 +371,7 @@ impl<'a> Searcher<'a> {
             return if in_check { mated_at(ply) } else { DRAW };
         }
 
-        let hash_move = entry.and_then(|entry| entry.best_move());
+        let hash_move = entry.and_then(tt::Entry::best_move);
         let original_alpha = alpha;
         let mut best_move = None;
         let mut best = -INFINITY;
@@ -310,10 +381,20 @@ impl<'a> Searcher<'a> {
         while let Some(mv) = moves.next() {
             let next = position.make_move(mv);
             tried += 1;
+            let calm = !in_check && !next.in_check() && !mv.is_tactical();
+            // Something has to be searched first, and it must not lose by force:
+            // any move could be the way out then.
+            if calm
+                && tried > 1
+                && best > -INFINITY
+                && mate_distance(best).is_none_or(|moves| moves > 0)
+                && static_score.is_some_and(|score| is_quiet_hopeless(depth, tried, score, alpha))
+            {
+                continue;
+            }
             let score = if tried == 1 {
                 -self.negamax(&next, depth - 1, ply + 1, -beta, -alpha, true)
             } else {
-                let calm = !in_check && !next.in_check() && !mv.is_tactical();
                 let reduction = if calm {
                     self.late_move_reduction(depth, tried, is_narrow)
                 } else {
@@ -321,7 +402,7 @@ impl<'a> Searcher<'a> {
                 };
                 self.search_later_move(&next, depth, reduction, ply, alpha, beta)
             };
-            if self.stopped {
+            if self.is_stopped() {
                 break;
             }
             best = best.max(score);
@@ -340,7 +421,7 @@ impl<'a> Searcher<'a> {
             }
         }
         self.history.pop();
-        if self.stopped {
+        if self.is_stopped() {
             return DRAW;
         }
 
@@ -354,6 +435,33 @@ impl<'a> Searcher<'a> {
         self.table
             .store(position.hash(), depth, ply, best, bound, best_move);
         best
+    }
+
+    /// Tries to show without searching every move that `position` is worth at
+    /// least `beta`, because it already looks good enough.
+    fn prune_by_score(
+        &mut self,
+        position: &Position,
+        depth: u16,
+        ply: u16,
+        beta: i32,
+        static_score: i32,
+        may_pass: bool,
+    ) -> Option<i32> {
+        if static_score < beta || mate_distance(beta).is_some() {
+            return None;
+        }
+        // Reverse futility pruning: so far ahead that the opponent can't catch up
+        // in the few moves that are left.
+        let margin = REVERSE_FUTILITY_MARGIN * i32::from(depth);
+        if depth <= REVERSE_FUTILITY_DEPTH && static_score - margin >= beta {
+            return Some(static_score);
+        }
+        if may_pass {
+            self.try_null_move(position, depth, ply, beta)
+        } else {
+            None
+        }
     }
 
     /// Principal variation search: the first move is probably the best, so for
@@ -371,7 +479,7 @@ impl<'a> Searcher<'a> {
         let full = depth - 1;
         let reduced = full.saturating_sub(reduction).max(1).min(full);
         let mut score = -self.negamax(next, reduced, ply + 1, -alpha - 1, -alpha, true);
-        if self.stopped {
+        if self.is_stopped() {
             return DRAW;
         }
         if score > alpha && reduced < full {
@@ -399,7 +507,10 @@ impl<'a> Searcher<'a> {
     /// real move surely does too, so a shallow search is enough.
     ///
     /// That's wrong in zugzwang, where every move makes things worse. It mostly
-    /// happens with few pieces left, so those positions are left out.
+    /// happens with few pieces left. So with only one, a normal search without any
+    /// null moves has to confirm the result, and with none it isn't tried at all.
+    ///
+    /// The caller has checked that the position looks good enough.
     fn try_null_move(
         &mut self,
         position: &Position,
@@ -407,12 +518,8 @@ impl<'a> Searcher<'a> {
         ply: u16,
         beta: i32,
     ) -> Option<i32> {
-        if !self.selective
-            || depth < PRUNING_DEPTH
-            || mate_distance(beta).is_some()
-            || !has_several_pieces(position)
-            || self.evaluator.evaluate(position) < beta
-        {
+        let pieces = count_pieces(position);
+        if !self.null_moves || depth < PRUNING_DEPTH || pieces == 0 {
             return None;
         }
         let reduced = depth.saturating_sub(3 + depth / 4);
@@ -420,8 +527,16 @@ impl<'a> Searcher<'a> {
         let next = position.make_null_move();
         let score = -self.negamax(&next, reduced, ply + 1, -beta, -beta + 1, false);
         self.history.pop();
-        if self.stopped || score < beta {
+        if self.is_stopped() || score < beta {
             return None;
+        }
+        if pieces == 1 {
+            self.null_moves = false;
+            let confirmed = self.negamax(position, reduced.max(1), ply, beta - 1, beta, false);
+            self.null_moves = true;
+            if self.is_stopped() || confirmed < beta {
+                return None;
+            }
         }
         // a mate found after passing isn't a real one
         Some(if mate_distance(score).is_some() {
@@ -439,7 +554,7 @@ impl<'a> Searcher<'a> {
     fn quiescence(&mut self, position: &Position, ply: u16, mut alpha: i32, beta: i32) -> i32 {
         self.enter_node(ply);
         self.pv.clear(ply);
-        if self.stopped {
+        if self.is_stopped() {
             return DRAW;
         }
 
@@ -476,10 +591,12 @@ impl<'a> Searcher<'a> {
             self.selective && !in_check && position.occupied().count() >= DELTA_MIN_PIECES;
 
         self.history.push(position);
-        for mv in OrderedMoves::new(position, moves, None, &self.quiets, ply) {
-            // A capture that loses material is no better than standing pat.
-            if self.selective && !in_check && !see::gains_at_least(position, mv, 0) {
-                continue;
+        let mut moves = OrderedMoves::new(position, moves, None, &self.quiets, ply);
+        while let Some(mv) = moves.next() {
+            // A capture that loses material is no better than standing pat, and
+            // there are only more of them to come.
+            if self.selective && !in_check && moves.is_losing() {
+                break;
             }
             if may_skip && mv.promotion().is_none() {
                 let captured = mv.captured_square().and_then(|s| position.piece_on(s));
@@ -491,7 +608,7 @@ impl<'a> Searcher<'a> {
                 }
             }
             let score = -self.quiescence(&position.make_move(mv), ply + 1, -beta, -alpha);
-            if self.stopped {
+            if self.is_stopped() {
                 break;
             }
             best = best.max(score);
@@ -519,11 +636,22 @@ impl<'a> Searcher<'a> {
     }
 }
 
-/// Whether the side to move has at least two pieces besides its king and pawns.
-fn has_several_pieces(position: &Position) -> bool {
+/// The number of pieces the side to move has besides its king and pawns.
+fn count_pieces(position: &Position) -> u32 {
     let us = position.side_to_move();
     let pawns = position.pieces(us, PieceType::Pawn);
-    position.color(us).count() - pawns.count() > 2
+    position.color(us).count() - pawns.count() - 1
+}
+
+/// Whether a quiet move isn't worth searching at this depth.
+///
+/// Either the position is so much worse than `alpha` that a quiet move can't make
+/// up for it, or so many moves have failed that the rest, which are less
+/// promising, probably fail as well.
+fn is_quiet_hopeless(depth: u16, tried: u32, static_score: i32, alpha: i32) -> bool {
+    let hope = FUTILITY_BASE + FUTILITY_MARGIN * i32::from(depth);
+    let enough_moves = 3 + u32::from(depth) * u32::from(depth);
+    depth <= QUIET_PRUNING_DEPTH && (static_score + hope <= alpha || tried > enough_moves)
 }
 
 /// Whether neither side can ever give mate: two kings with at most one knight
@@ -559,14 +687,14 @@ mod tests {
     }
 
     fn search(fen: &str, depth: u16) -> SearchResult {
-        let mut table = TranspositionTable::new(1);
-        Searcher::new(&mut table, History::new()).search(&parse(fen), &SearchLimits::depth(depth))
+        let table = TranspositionTable::new(1);
+        Searcher::new(&table, History::new()).search(&parse(fen), &SearchLimits::depth(depth))
     }
 
     /// A search that skips nothing, so its score is exact.
     fn exact_search(fen: &str, depth: u16) -> SearchResult {
-        let mut table = TranspositionTable::new(1);
-        let mut searcher = Searcher::new(&mut table, History::new());
+        let table = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(&table, History::new());
         searcher.selective = false;
         searcher.search(&parse(fen), &SearchLimits::depth(depth))
     }
@@ -610,8 +738,8 @@ mod tests {
             ("3rk3/8/2p5/3p4/8/2N5/3R4/4K3 w - - 0 1", 3),
         ] {
             for depth in 1..=max_depth {
-                let mut table = TranspositionTable::new(1);
-                let mut searcher = Searcher::new(&mut table, History::new());
+                let table = TranspositionTable::new(1);
+                let mut searcher = Searcher::new(&table, History::new());
                 searcher.selective = false;
                 let expected = minimax(&mut searcher, &parse(fen), depth, 0);
                 let score = exact_search(fen, depth).score;
@@ -693,14 +821,14 @@ mod tests {
             position = position.make_move(mv);
         }
         // going back to h8 repeats the first position
-        let mut table = TranspositionTable::new(1);
-        let result = Searcher::new(&mut table, history).search(&position, &SearchLimits::depth(3));
+        let table = TranspositionTable::new(1);
+        let result = Searcher::new(&table, history).search(&position, &SearchLimits::depth(3));
         assert_eq!(result.best_move.unwrap().to_string(), "g8h8");
         assert_eq!(result.score, DRAW);
         // without the history, Black is simply losing
-        let mut table = TranspositionTable::new(1);
+        let table = TranspositionTable::new(1);
         let result =
-            Searcher::new(&mut table, History::new()).search(&position, &SearchLimits::depth(3));
+            Searcher::new(&table, History::new()).search(&position, &SearchLimits::depth(3));
         assert!(result.score < -300, "{}", result.score);
     }
 
@@ -722,11 +850,11 @@ mod tests {
     #[test]
     fn second_search_profits_from_the_first() {
         let position = parse(POSITIONS[2]);
-        let mut table = TranspositionTable::new(1);
+        let table = TranspositionTable::new(1);
         let first =
-            Searcher::new(&mut table, History::new()).search(&position, &SearchLimits::depth(4));
+            Searcher::new(&table, History::new()).search(&position, &SearchLimits::depth(4));
         let second =
-            Searcher::new(&mut table, History::new()).search(&position, &SearchLimits::depth(4));
+            Searcher::new(&table, History::new()).search(&position, &SearchLimits::depth(4));
         assert_eq!(second.best_move, first.best_move);
         assert!(
             second.nodes * 2 < first.nodes,
@@ -741,10 +869,10 @@ mod tests {
         // Fine #70: only the kings can move, so there are few positions but
         // countless ways to reach them. Without a table, depth 13 alone takes
         // 1.5 million nodes.
-        let mut table = TranspositionTable::new(16);
+        let table = TranspositionTable::new(16);
         let position = parse("8/k7/3p4/p2P1p2/P2P1P2/8/8/K7 w - - 0 1");
         let result =
-            Searcher::new(&mut table, History::new()).search(&position, &SearchLimits::depth(18));
+            Searcher::new(&table, History::new()).search(&position, &SearchLimits::depth(18));
         assert!(result.nodes < 500_000, "{}", result.nodes);
     }
 
@@ -762,13 +890,13 @@ mod tests {
             "4k3/8/8/3p4/8/8/3P4/4K3 w - - 0 1",
             "8/5k2/8/8/P7/8/8/K7 w - - 0 1",
         ] {
-            let mut table = TranspositionTable::new(1);
-            let mut searcher = Searcher::new(&mut table, History::new());
+            let table = TranspositionTable::new(1);
+            let mut searcher = Searcher::new(&table, History::new());
             searcher.selective = false;
             let expected = searcher.negamax(&parse(fen), depth, 0, -INFINITY, INFINITY, false);
             for wrong_guess in [expected, expected - 300, expected + 300] {
-                let mut table = TranspositionTable::new(1);
-                let mut searcher = Searcher::new(&mut table, History::new());
+                let table = TranspositionTable::new(1);
+                let mut searcher = Searcher::new(&table, History::new());
                 searcher.selective = false;
                 let score = searcher.search_root(&parse(fen), depth, wrong_guess);
                 assert_eq!(score, expected, "{fen} from {wrong_guess}");
@@ -822,33 +950,53 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: run with --release"]
     fn null_move_is_not_fooled_by_zugzwang() {
-        // After Rf1 every black move loses. Passing would save Black, so a
-        // null move makes the winning move look bad.
-        let mut table = TranspositionTable::new(16);
+        // After Rf1 every black move loses. Passing would save Black, so a null
+        // move makes the winning move look bad. Black has a single piece left,
+        // which is why its null moves have to be confirmed.
+        let table = TranspositionTable::new(16);
         let position = parse("8/8/p1p5/1p5p/1P5p/8/PPP2K1p/4R1rk w - - 0 1");
-        let result =
-            Searcher::new(&mut table, History::new()).search(&position, &SearchLimits::depth(12));
+        let limits = SearchLimits {
+            nodes: Some(4_000_000),
+            ..SearchLimits::depth(24)
+        };
+        let result = Searcher::new(&table, History::new()).search(&position, &limits);
         assert_eq!(result.best_move.unwrap().to_string(), "e1f1");
     }
 
     #[test]
-    fn null_move_needs_two_pieces() {
+    fn counting_pieces() {
         for (fen, expected) in [
-            ("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1", false),
-            ("4k3/pppp4/8/8/8/8/PPPP4/R3K3 w - - 0 1", false),
-            ("4k3/pppp4/8/8/8/8/PPPP4/RN2K3 w - - 0 1", true),
+            ("4k3/pppp4/8/8/8/8/PPPP4/4K3 w - - 0 1", 0),
+            ("4k3/pppp4/8/8/8/8/PPPP4/R3K3 w - - 0 1", 1),
+            ("4k3/pppp4/8/8/8/8/PPPP4/RN2K3 w - - 0 1", 2),
             // only the side to move counts
-            ("4k3/pppp4/8/8/8/8/PPPP4/RN2K3 b - - 0 1", false),
+            ("4k3/pppp4/8/8/8/8/PPPP4/RN2K3 b - - 0 1", 0),
         ] {
-            assert_eq!(has_several_pieces(&parse(fen)), expected, "{fen}");
+            assert_eq!(count_pieces(&parse(fen)), expected, "{fen}");
         }
     }
 
     #[test]
+    fn quiet_moves_are_skipped_only_without_hope() {
+        // equal or better: nothing is skipped until many moves have failed
+        assert!(!is_quiet_hopeless(1, 4, 0, 0));
+        assert!(is_quiet_hopeless(1, 5, 0, 0));
+        assert!(!is_quiet_hopeless(3, 12, 0, 0));
+        assert!(is_quiet_hopeless(3, 13, 0, 0));
+        // far behind: at once, but with more patience at higher depth
+        assert!(is_quiet_hopeless(1, 2, -190, 0));
+        assert!(!is_quiet_hopeless(1, 2, -189, 0));
+        assert!(!is_quiet_hopeless(2, 2, -190, 0));
+        // never in deep searches
+        assert!(!is_quiet_hopeless(QUIET_PRUNING_DEPTH + 1, 200, -5_000, 0));
+    }
+
+    #[test]
     fn late_move_reductions_grow_slowly() {
-        let mut table = TranspositionTable::new(1);
-        let searcher = Searcher::new(&mut table, History::new());
+        let table = TranspositionTable::new(1);
+        let searcher = Searcher::new(&table, History::new());
         let reduction = |depth, tried| searcher.late_move_reduction(depth, tried, true);
         // shallow searches and the first moves are left alone
         assert_eq!((reduction(2, 30), reduction(10, 3)), (0, 0));
@@ -871,8 +1019,8 @@ mod tests {
     fn network_replaces_the_evaluation() {
         let network = Some(Arc::new(random_network()));
         let run = |network| {
-            let mut table = TranspositionTable::new(1);
-            Searcher::new(&mut table, History::new())
+            let table = TranspositionTable::new(1);
+            Searcher::new(&table, History::new())
                 .with_network(network)
                 .search(&parse(POSITIONS[1]), &SearchLimits::depth(3))
         };
@@ -880,8 +1028,8 @@ mod tests {
         assert_ne!(with_network.score, run(None).score);
         assert_eq!(with_network.score, run(network).score);
         // rules come before any evaluation
-        let mut table = TranspositionTable::new(1);
-        let result = Searcher::new(&mut table, History::new())
+        let table = TranspositionTable::new(1);
+        let result = Searcher::new(&table, History::new())
             .with_network(Some(Arc::new(random_network())))
             .search(
                 &parse("6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1"),
@@ -893,8 +1041,8 @@ mod tests {
     // ---------- limits ----------
 
     fn limited(fen: &str, limits: &SearchLimits) -> SearchResult {
-        let mut table = TranspositionTable::new(1);
-        Searcher::new(&mut table, History::new()).search(&parse(fen), limits)
+        let table = TranspositionTable::new(1);
+        Searcher::new(&table, History::new()).search(&parse(fen), limits)
     }
 
     #[test]
@@ -932,8 +1080,8 @@ mod tests {
         // neither in the history nor in later searches with the same table
         let mut history = History::new();
         history.push(&parse(Position::START_FEN));
-        let mut table = TranspositionTable::new(1);
-        let mut searcher = Searcher::new(&mut table, history.clone());
+        let table = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(&table, history.clone());
         let position = parse("kbK5/pp6/1P6/8/8/8/8/R7 w - - 0 1");
         for nodes in 1..300 {
             let limits = SearchLimits {
@@ -956,9 +1104,9 @@ mod tests {
             ..SearchLimits::default()
         };
         for fen in POSITIONS {
-            let mut table = TranspositionTable::new(1);
+            let table = TranspositionTable::new(1);
             let stop = Arc::new(AtomicBool::new(true));
-            let result = Searcher::new(&mut table, History::new())
+            let result = Searcher::new(&table, History::new())
                 .with_stop_flag(stop)
                 .search(&parse(fen), &limits);
             let mv = result.best_move.unwrap();
@@ -968,9 +1116,9 @@ mod tests {
 
     #[test]
     fn reports_every_depth_once() {
-        let mut table = TranspositionTable::new(1);
+        let table = TranspositionTable::new(1);
         let mut reports = Vec::new();
-        let result = Searcher::new(&mut table, History::new()).search_and_report(
+        let result = Searcher::new(&table, History::new()).search_and_report(
             &parse(POSITIONS[2]),
             &SearchLimits::depth(5),
             |report| reports.push(report.clone()),
@@ -987,8 +1135,8 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let search = std::thread::spawn(move || {
-            let mut table = TranspositionTable::new(1);
-            Searcher::new(&mut table, History::new())
+            let table = TranspositionTable::new(1);
+            Searcher::new(&table, History::new())
                 .with_stop_flag(flag)
                 .search(&parse(POSITIONS[1]), &SearchLimits::default())
         });
@@ -1034,8 +1182,8 @@ mod tests {
     // ---------- quiescence ----------
 
     fn quiesce(fen: &str) -> i32 {
-        let mut table = TranspositionTable::new(1);
-        let mut searcher = Searcher::new(&mut table, History::new());
+        let table = TranspositionTable::new(1);
+        let mut searcher = Searcher::new(&table, History::new());
         searcher.selective = false;
         searcher.quiescence(&parse(fen), 0, -INFINITY, INFINITY)
     }

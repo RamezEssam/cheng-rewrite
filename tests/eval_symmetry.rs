@@ -4,7 +4,7 @@
 use cheng::eval::evaluate;
 use cheng::position::Position;
 
-const POSITIONS: [&str; 12] = [
+const POSITIONS: [&str; 13] = [
     Position::START_FEN,
     "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
     "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
@@ -19,6 +19,7 @@ const POSITIONS: [&str; 12] = [
     // drawish endings: the wrong bishop, and bishops on opposite colors
     "8/6kP/8/5B1K/8/8/8/8 b - - 0 1",
     "5b1k/7P/4P3/8/4BK2/8/8/8 w - - 0 66",
+    "5r1k/3R3P/6B1/3Kp3/5P2/8/1b6/8 w - - 0 56",
 ];
 
 /// The same position with the colors swapped and the board turned upside down.

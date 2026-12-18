@@ -201,6 +201,27 @@ fn bad_input_is_reported_and_survived() {
 }
 
 #[test]
+fn several_threads() {
+    let mut engine = Engine::start();
+    engine.send("setoption name Threads value 4");
+    engine.send(&format!("position fen {KIWIPETE}"));
+    assert_ne!(engine.best_move("go depth 8"), "0000");
+    // all of them stop at once, also when the program ends
+    engine.send("go infinite");
+    engine.read_until("info depth 5");
+    let start = Instant::now();
+    engine.send("stop");
+    engine.read_until("bestmove");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    engine.send("setoption name Threads value many");
+    engine.read_until("info string error");
+    engine.send("go infinite");
+    engine.read_until("info depth 3");
+    engine.send("quit");
+    engine.assert_exits();
+}
+
+#[test]
 fn nnue_is_optional() {
     let mut engine = Engine::start();
     engine.send("uci");

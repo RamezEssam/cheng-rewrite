@@ -35,11 +35,14 @@ with **191 wins, 8 draws and 1 loss**.
   skipped that depth.
 - A transposition table with a fixed size, which stores the best move and is kept
   between moves. The original's grew without limit and was cleared before every move.
-- Static exchange evaluation, to skip captures that lose material.
+- Any number of threads, which share the transposition table.
+- Static exchange evaluation, to skip captures that lose material or try them last.
+- Reverse futility, futility and late move pruning near the end of each line.
 - Delta pruning in the quiescence search, which also looks at every way out of check.
 - Late move reductions that grow with depth and move number, instead of always
   one ply.
-- Null-move pruning with protection against zugzwang.
+- Null-move pruning with protection against zugzwang: with only one piece left, a
+  normal search has to confirm the result.
 - Better move ordering: the stored best move first, and history scores that are
   bounded and also count failures.
 - Draws by the 50-move rule and insufficient material, not only by repetition.
@@ -48,8 +51,9 @@ with **191 wins, 8 draws and 1 loss**.
 
 - A smooth transition from middlegame to endgame over the whole game. The original
   could jump when a trade crossed one of its two phase limits.
-- Knows two kinds of drawish ending: the wrong-coloured bishop with a rook pawn,
-  and bishops on opposite colours.
+- Knows typical drawish endings: the wrong-coloured bishop with a rook pawn, and
+  bishops on opposite colours, with or without rooks.
+- Piece values and placement are updated with each move instead of added up again.
 
 - Optional evaluation by a neural network, see [below](#neural-network).
 
@@ -58,12 +62,15 @@ with **191 wins, 8 draws and 1 loss**.
 - Never plans to use more time than is left on the clock.
 - Supports limits by depth, nodes, time per move and game clock, in any order.
 - Plays forced moves at once when a clock is running.
+- Takes more time when the best move has just changed or the score is falling, and
+  less when the choice is clear.
 
 ### UCI
 
 - Reads commands while searching, so `stop`, `isready` and `quit` always work.
 - Bad input is reported instead of crashing the engine.
-- `Hash` option for the size of the transposition table.
+- `Hash` option for the size of the transposition table, and `Threads` for the
+  number of threads.
 - Full search information: selective depth, speed, time and table usage.
 - Extra commands: `d`, `eval`, `bench` and `go perft <depth>`.
 
@@ -151,7 +158,6 @@ tools\match.ps1 -Old tools\bin\before.exe -Sprt
 
 ## Not supported yet
 
-- Searching with more than one thread
 - Pondering (thinking during the opponent's turn)
 - Opening books, endgame tablebases and Chess960
 

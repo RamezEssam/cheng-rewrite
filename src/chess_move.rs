@@ -38,6 +38,16 @@ impl Move {
         Self(from.raw() as u16 | (to.raw() as u16) << 6 | (flag as u16) << 12)
     }
 
+    /// The 16 bits as a number, for the transposition table.
+    pub(crate) const fn to_bits(self) -> u16 {
+        self.0
+    }
+
+    /// The reverse of [`Self::to_bits`]. The bits must come from a real move.
+    pub(crate) const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
     #[must_use]
     pub const fn from(self) -> Square {
         Square::ALL[(self.0 & 0x3F) as usize]

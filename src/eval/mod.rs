@@ -8,7 +8,7 @@ mod terms;
 pub use score::Score;
 
 use crate::position::Position;
-use crate::types::{Color, PieceType};
+use crate::types::{Color, Piece, PieceType, Square};
 
 /// How much each kind of piece counts towards the middlegame, pawn to king.
 const PHASE_WEIGHT: [i32; PieceType::COUNT] = [0, 1, 1, 2, 4, 0];
@@ -20,8 +20,10 @@ const MAX_PHASE: i32 = 24;
 #[must_use]
 pub fn evaluate(position: &Position) -> i32 {
     let score =
-        piece_squares(position) + terms(position, Color::White) - terms(position, Color::Black);
-    let white = score.blend(phase(position), MAX_PHASE);
+        position.placement() + terms(position, Color::White) - terms(position, Color::Black);
+    // promotions can push the phase over the maximum
+    let white = score.blend(position.phase().min(MAX_PHASE), MAX_PHASE);
+    let white = drawish::adjust_with_rooks(position, white);
     correct_drawish(position, for_side_to_move(position, white))
 }
 
@@ -54,33 +56,20 @@ pub const fn piece_value(kind: PieceType) -> i32 {
     tables::highest_value(kind)
 }
 
-/// Material and piece placement, White's minus Black's.
-fn piece_squares(position: &Position) -> Score {
-    let mut score = Score::ZERO;
-    for square in position.occupied() {
-        if let Some(piece) = position.piece_on(square) {
-            let value = tables::piece_square(piece, square);
-            match piece.color() {
-                Color::White => score += value,
-                Color::Black => score -= value,
-            }
-        }
+/// What `piece` on `square` adds to the score, from White's side. The position
+/// keeps the sum over all pieces up to date.
+pub(crate) fn piece_placement(piece: Piece, square: Square) -> Score {
+    let value = tables::piece_square(piece, square);
+    match piece.color() {
+        Color::White => value,
+        Color::Black => -value,
     }
-    score
 }
 
-/// From `MAX_PHASE` with all pieces on the board down to 0 with only kings and
-/// pawns left.
-fn phase(position: &Position) -> i32 {
-    let mut phase = 0;
-    for kind in PieceType::ALL {
-        for color in Color::ALL {
-            let count = position.pieces(color, kind).count().cast_signed();
-            phase += count * PHASE_WEIGHT[kind.index()];
-        }
-    }
-    // promotions can push it over the maximum
-    phase.min(MAX_PHASE)
+/// How much one piece counts towards the middlegame. All pieces together give
+/// `MAX_PHASE`, and only kings and pawns give 0.
+pub(crate) const fn phase_weight(kind: PieceType) -> i32 {
+    PHASE_WEIGHT[kind.index()]
 }
 
 #[cfg(test)]
@@ -102,15 +91,20 @@ mod tests {
 
     #[test]
     fn phase_follows_the_pieces() {
+        let phase = |position: &Position| position.phase();
         assert_eq!(phase(&parse(Position::START_FEN)), MAX_PHASE);
         // no queens
         let no_queens = "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1";
         assert_eq!(phase(&parse(no_queens)), 16);
         assert_eq!(phase(&parse("4k3/pppppppp/8/8/8/8/8/R3K3 w - - 0 1")), 2);
         assert_eq!(phase(&parse("4k3/pppppppp/8/8/8/8/8/4K3 w - - 0 1")), 0);
-        // nine queens must not go past the maximum
-        let queens = "k7/8/8/8/8/8/QQ6/QQQQQQQK b - - 0 1";
-        assert_eq!(phase(&parse(queens)), MAX_PHASE);
+        // nine queens go past the maximum, which must not distort the score:
+        // it is the plain middlegame score then
+        let queens = parse("k7/8/8/8/8/8/QQ6/QQQQQQQK b - - 0 1");
+        assert_eq!(phase(&queens), 36);
+        let score = queens.placement() + terms(&queens, Color::White);
+        let score = score - terms(&queens, Color::Black);
+        assert_eq!(evaluate(&queens), -score.blend(MAX_PHASE, MAX_PHASE));
     }
 
     #[test]
@@ -126,7 +120,7 @@ mod tests {
     fn endgame_score_by_hand() {
         let fen = "4k3/8/8/8/4P3/8/8/4K3 w - - 0 1";
         // phase 0, kings cancel out: one pawn on e4 in the endgame table
-        let placement = piece_squares(&parse(fen)).blend(0, MAX_PHASE);
+        let placement = parse(fen).placement().blend(0, MAX_PHASE);
         assert_eq!(placement, 94 - 7);
         // plus isolated (-10), passed on the 4th rank (+50), and the black king
         // on a half-open file (+10)

@@ -299,6 +299,11 @@ capture ordering and qsearch pruning, futility and reverse futility pruning,
 late move pruning, incremental eval, an improved time manager, and later Lazy SMP
 on top of the shared TT, which is already `Sync`-friendly with atomic entries.
 
+Status: all of these are implemented, and so is an optional neural network. Only
+SEE in the quiescence search and the network have been confirmed by matches so far
+(SEE by one that was stopped early). The rest passed the tests and solves tactical
+puzzles at least as well as before, but its effect on strength isn't measured yet.
+
 ---
 
 ## Old code → new home (porting cheat sheet)

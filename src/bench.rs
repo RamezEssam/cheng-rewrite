@@ -39,8 +39,8 @@ pub fn run(depth: u16) -> (u64, Duration) {
     let mut time = Duration::ZERO;
     for fen in POSITIONS {
         let position = Position::from_fen(fen).expect("bench positions are valid");
-        let mut table = TranspositionTable::new(16);
-        let mut searcher = Searcher::new(&mut table, History::new());
+        let table = TranspositionTable::new(16);
+        let mut searcher = Searcher::new(&table, History::new());
         let result = searcher.search(&position, &SearchLimits::depth(depth));
         nodes += result.nodes;
         time += result.time;

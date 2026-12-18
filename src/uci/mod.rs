@@ -17,7 +17,7 @@ use crate::eval::evaluate;
 use crate::nnue::{Network, NnueEvaluator};
 use crate::perft::divide;
 use crate::position::{History, Position};
-use crate::search::{SearchResult, Searcher, TranspositionTable, mate_distance};
+use crate::search::{STACK_SIZE, SearchResult, SharedSearch, TranspositionTable, mate_distance};
 use command::{Command, GoOptions};
 
 /// The size of the transposition table in megabytes.
@@ -27,8 +27,7 @@ const MAX_HASH: usize = 4_096;
 /// The network of Stockfish 13.
 const DEFAULT_NETWORK: &str = "networks/nn-62ef826d1a6d.nnue";
 
-/// The search calls itself for every ply, so give it plenty of room.
-const STACK_SIZE: usize = 16 * 1024 * 1024;
+const MAX_THREADS: usize = 256;
 
 /// Reads commands from `input` until `quit` or the end of it.
 ///
@@ -83,6 +82,7 @@ struct Engine<W> {
     /// Lent to the search thread while it's running.
     table: Option<TranspositionTable>,
     search: Option<RunningSearch>,
+    threads: usize,
     use_nnue: bool,
     network_file: String,
     /// Loaded only while `use_nnue` is on.
@@ -103,6 +103,7 @@ impl<W: Write + Send + 'static> Engine<W> {
             history: History::new(),
             table: None,
             search: None,
+            threads: 1,
             use_nnue: false,
             network_file: DEFAULT_NETWORK.to_owned(),
             network: None,
@@ -172,8 +173,9 @@ impl<W: Write + Send + 'static> Engine<W> {
         self.output.line(&format!(
             "option name Hash type spin default {DEFAULT_HASH} min 1 max {MAX_HASH}"
         ));
-        self.output
-            .line("option name Threads type spin default 1 min 1 max 1");
+        self.output.line(&format!(
+            "option name Threads type spin default 1 min 1 max {MAX_THREADS}"
+        ));
         self.output
             .line("option name Use NNUE type check default false");
         self.output.line(&format!(
@@ -212,8 +214,13 @@ impl<W: Write + Send + 'static> Engine<W> {
                 self.table = Some(TranspositionTable::new(megabytes.clamp(1, MAX_HASH)));
                 Ok(())
             }
-            // there is only one thread so far, but GUIs like to set this
-            "threads" => Ok(()),
+            "threads" => {
+                let threads: usize = value
+                    .parse()
+                    .map_err(|_| format!("bad value {value:?} for Threads"))?;
+                self.threads = threads.clamp(1, MAX_THREADS);
+                Ok(())
+            }
             "use nnue" => {
                 self.use_nnue = match value.to_ascii_lowercase().as_str() {
                     "true" => true,
@@ -256,7 +263,8 @@ impl<W: Write + Send + 'static> Engine<W> {
         let history = self.history.clone();
         let output = self.output.clone();
         let network = self.network.clone();
-        let mut table = self
+        let threads = self.threads;
+        let table = self
             .table
             .take()
             .unwrap_or_else(|| TranspositionTable::new(DEFAULT_HASH));
@@ -264,10 +272,15 @@ impl<W: Write + Send + 'static> Engine<W> {
         let stop_flag = Arc::clone(&stop);
 
         let search = move || {
-            let result = Searcher::new(&mut table, history)
-                .with_stop_flag(Arc::clone(&stop_flag))
-                .with_network(network)
-                .search_and_report(&position, &limits, |result| output.line(&info(result)));
+            let shared = SharedSearch {
+                table: &table,
+                history: &history,
+                network,
+                stop: Arc::clone(&stop_flag),
+            };
+            let result = shared.run(threads, &position, &limits, |result| {
+                output.line(&info(result));
+            });
             // an infinite search may only answer once it's told to
             while wait_for_stop && !stop_flag.load(Ordering::Relaxed) {
                 thread::park();

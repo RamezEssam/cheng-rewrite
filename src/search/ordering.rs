@@ -1,10 +1,15 @@
-use super::quiets::{MAX_QUIET, QuietStats};
+use super::quiets::{MAX_HISTORY, MAX_QUIET, QuietStats};
+use super::see;
 use crate::chess_move::{Move, MoveList};
 use crate::position::Position;
 use crate::types::PieceType;
 
-/// Puts every capture and promotion ahead of the quiet moves.
+/// Puts captures and promotions ahead of the quiet moves.
 const TACTICAL: i32 = MAX_QUIET + 100;
+
+/// Puts those that lose material behind everything else. Among them, the order
+/// stays the same.
+const LOSING: i32 = -MAX_HISTORY - 1_000;
 
 /// The best move from an earlier visit comes before everything else.
 const HASH_MOVE: i32 = TACTICAL + 1_000;
@@ -14,18 +19,20 @@ const VALUE: [i32; PieceType::COUNT] = [1, 2, 3, 4, 5, 6];
 
 /// Hands out moves from most to least promising.
 ///
-/// The better the first move, the more alpha-beta can skip. Each move is scored
-/// once, and the best remaining one is looked up only when it's needed, because
-/// the search often stops after one or two.
-pub(super) struct OrderedMoves {
+/// The better the first move, the more alpha-beta can skip. The best remaining
+/// one is looked up only when it's needed, because the search often stops after
+/// one or two. For the same reason, whether a capture loses material is only
+/// worked out when its turn comes.
+pub(super) struct OrderedMoves<'a> {
+    position: &'a Position,
     moves: MoveList,
     scores: [i32; MoveList::CAPACITY],
     next: usize,
 }
 
-impl OrderedMoves {
+impl<'a> OrderedMoves<'a> {
     pub(super) fn new(
-        position: &Position,
+        position: &'a Position,
         moves: MoveList,
         hash_move: Option<Move>,
         quiets: &QuietStats,
@@ -43,6 +50,7 @@ impl OrderedMoves {
             };
         }
         Self {
+            position,
             moves,
             scores,
             next: 0,
@@ -53,23 +61,38 @@ impl OrderedMoves {
     pub(super) fn earlier(&self) -> &[Move] {
         &self.moves[..self.next.saturating_sub(1)]
     }
+
+    /// Whether the latest move was a capture or promotion that loses material.
+    /// Then all the moves after it are, too.
+    pub(super) fn is_losing(&self) -> bool {
+        let latest = self.next.checked_sub(1);
+        latest.is_some_and(|latest| self.scores[latest] < -MAX_HISTORY)
+    }
 }
 
-impl Iterator for OrderedMoves {
+impl Iterator for OrderedMoves<'_> {
     type Item = Move;
 
     fn next(&mut self) -> Option<Move> {
-        // on equal scores the later move wins, which is as good as any
-        let best = (self.next..self.moves.len()).max_by_key(|&i| self.scores[i])?;
-        self.moves.swap(self.next, best);
-        self.scores.swap(self.next, best);
-        let mv = self.moves[self.next];
-        self.next += 1;
-        Some(mv)
+        loop {
+            // on equal scores the later move wins, which is as good as any
+            let best = (self.next..self.moves.len()).max_by_key(|&i| self.scores[i])?;
+            let (mv, score) = (self.moves[best], self.scores[best]);
+            let is_unchecked = (TACTICAL..HASH_MOVE).contains(&score);
+            if is_unchecked && !see::gains_at_least(self.position, mv, 0) {
+                self.scores[best] = score - TACTICAL + LOSING;
+                continue;
+            }
+            self.moves.swap(self.next, best);
+            self.scores.swap(self.next, best);
+            self.next += 1;
+            return Some(mv);
+        }
     }
 }
 
 /// Most valuable victim first, and among those the least valuable attacker.
+/// From `TACTICAL` to just below `HASH_MOVE`.
 fn score_tactical(position: &Position, mv: Move) -> i32 {
     let value_on = |square| {
         let piece = position.piece_on(square);
@@ -98,6 +121,36 @@ mod tests {
         // rook also attacks the pawn on a4
         let moves = ordered("4k3/8/8/3q4/p2RP3/4N3/8/4K3 w - - 0 1");
         assert_eq!(moves[..4], ["e4d5", "e3d5", "d4d5", "d4a4"]);
+    }
+
+    #[test]
+    fn losing_captures_come_last() {
+        // the queen can take a protected pawn on d5 or a free one on a4
+        let position = Position::from_fen("4k3/8/2p5/3p4/p7/8/8/3QK3 w - - 0 1").unwrap();
+        let quiets = QuietStats::new();
+        let mut moves = OrderedMoves::new(&position, position.legal_moves(), None, &quiets, 0);
+        assert_eq!(moves.next().unwrap().to_string(), "d1a4");
+        assert!(!moves.is_losing());
+        let mut last = None;
+        while let Some(mv) = moves.next() {
+            assert_eq!(moves.is_losing(), mv.to_string() == "d1d5");
+            last = Some(mv);
+        }
+        assert_eq!(last.unwrap().to_string(), "d1d5");
+        // as the stored best move it still comes first
+        let mut moves = OrderedMoves::new(&position, position.legal_moves(), last, &quiets, 0);
+        assert_eq!(moves.next(), last);
+        assert!(!moves.is_losing());
+    }
+
+    #[test]
+    fn scores_keep_the_groups_apart() {
+        // the highest and lowest tactical scores: a pawn takes a queen on the
+        // last rank and promotes, and a king takes a pawn
+        let highest = TACTICAL + 10 * (VALUE[4] + VALUE[4]) - VALUE[0];
+        let lowest = TACTICAL + 10 * VALUE[0] - VALUE[5];
+        assert!(TACTICAL > MAX_QUIET && lowest >= TACTICAL && highest < HASH_MOVE);
+        assert!(highest - TACTICAL + LOSING < -MAX_HISTORY);
     }
 
     #[test]

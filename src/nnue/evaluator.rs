@@ -9,6 +9,9 @@ use crate::types::{Color, Piece, PieceType, Square};
 /// Larger than any sensible score, and far away from the mate scores.
 const MAX_SCORE: i32 = 10_000;
 
+/// The number of remembered scores, a power of two.
+const REMEMBERED: usize = 1 << 16;
+
 /// Every kind of piece except the king.
 const KINDS: [PieceType; 5] = [
     PieceType::Pawn,
@@ -28,10 +31,15 @@ const KINDS: [PieceType; 5] = [
 ///
 /// The differences are found by comparing the pieces, so it doesn't matter how
 /// the search got from one position to the other.
+///
+/// A search also comes back to the same positions all the time, so the latest
+/// scores are remembered too.
 pub struct NnueEvaluator {
     network: Arc<Network>,
     /// By side and king square.
     cache: Vec<Sums>,
+    /// Hashes with their scores. The lowest bits of the hash give the place.
+    scores: Vec<(u64, i32)>,
 }
 
 /// The sums for one side, and the pieces they were made from.
@@ -52,11 +60,30 @@ impl NnueEvaluator {
         Self {
             network,
             cache: vec![empty; Color::COUNT * 64],
+            // Every place starts with a hash that belongs to the next one, so
+            // that it can't match.
+            scores: (1..).map(|hash| (hash, 0)).take(REMEMBERED).collect(),
         }
     }
 
     /// The score in centipawns for the side to move.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "only the low bits are kept anyway"
+    )]
     pub fn evaluate(&mut self, position: &Position) -> i32 {
+        let hash = position.hash();
+        let place = hash as usize & (REMEMBERED - 1);
+        let (remembered, score) = self.scores[place];
+        if remembered == hash {
+            return score;
+        }
+        let score = self.calculate(position);
+        self.scores[place] = (hash, score);
+        score
+    }
+
+    fn calculate(&mut self, position: &Position) -> i32 {
         let us = position.side_to_move();
         let ours = self.update(position, us);
         let theirs = self.update(position, !us);
@@ -148,6 +175,18 @@ mod tests {
                     let choice = usize::try_from(state >> 33).unwrap() % moves.len();
                     position = position.make_move(moves[choice]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_scores_are_right() {
+        let network = Arc::new(random_network());
+        let mut evaluator = NnueEvaluator::new(Arc::clone(&network));
+        let expected = POSITIONS.map(|fen| evaluator.calculate(&parse(fen)));
+        for _ in 0..3 {
+            for (fen, expected) in POSITIONS.into_iter().zip(expected) {
+                assert_eq!(evaluator.evaluate(&parse(fen)), expected, "{fen}");
             }
         }
     }
